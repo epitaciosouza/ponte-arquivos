@@ -1,59 +1,242 @@
-import {apiOrigin} from './config.js';
-let session=null, refreshing=null, config=null;
-async function configuration(){
-  if(!apiOrigin)throw Error('A conexão com o servidor de arquivos ainda precisa ser configurada.');
-  if(!config){const r=await fetch(apiOrigin+'/config');if(!r.ok)throw Error('Configuração de acesso indisponível.');config=await r.json()}
-  return config;
-}
-async function token(grant,body){
-  const cfg=await configuration();
-  const r=await fetch(cfg.url+'/auth/v1/token?grant_type='+grant,{method:'POST',headers:{'Content-Type':'application/json',apikey:cfg.key},body:JSON.stringify(body)});
-  if(!r.ok)throw Error(grant==='password'?'Confira o e-mail e a senha.':'Sessão expirada. Entre novamente.');
-  return r.json();
-}
-async function access(){
-  if(!session)throw Error('Entre novamente.');
-  if(Date.now()/1000>session.expires_at-60){
-    const previous=session;
-    refreshing??=token('refresh_token',{refresh_token:previous.refresh_token}).finally(()=>refreshing=null);
-    const updated=await refreshing;
-    if(session===previous)session=updated;
+import { projectUrl, publishableKey, ownerId } from './config.js';
+
+const bucket = 'ponte-arquivos';
+const maxBytes = 50_000_000;
+const pageSize = 100;
+const el = id => document.getElementById(id);
+let session;
+let refreshing;
+let busy = false;
+let listVersion = 0;
+
+async function loginToken(grant, data) {
+  const response = await fetch(projectUrl + '/auth/v1/token?grant_type=' + grant, {
+    method: 'POST',
+    headers: { apikey: publishableKey, 'Content-Type': 'application/json' },
+    body: JSON.stringify(data)
+  });
+  if (!response.ok) {
+    throw Error(grant === 'password' ? 'Confira o usuário e a senha.' : 'Sessão expirada. Entre novamente.');
   }
-  if(!session)throw Error('Entre novamente.');
-  return session.access_token;
-}
-async function api(path,opts={}){
-  const r=await fetch(apiOrigin+path,{...opts,headers:{...opts.headers,Authorization:'Bearer '+await access()}});
-  if(!r.ok)throw Error(r.status===403?'Esta conta não tem acesso ao Ponte.':r.status===401?'Sessão expirada. Entre novamente.':'Falha na operação. Verifique a conexão e tente novamente.');
-  return r.json();
-}
-async function download(path){
-  try{
-    const form=document.createElement('form');
-    form.method='POST';form.action=apiOrigin+path.replace('/api/files/','/download/');
-    const field=document.createElement('input');field.type='hidden';field.name='access_token';field.value=await access();
-    form.append(field);document.body.append(form);form.submit();form.remove();
-  }catch(e){el('state').textContent=e.message}
+  return response.json();
 }
 
-const el=id=>document.getElementById(id);
-const size=n=>{const units=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toLocaleString('pt-BR',{maximumFractionDigits:1})+' '+units[i]};
-let version=0;
-async function refresh(){const call=++version;try{let files=[],cursor;do{const r=await api('/api/files'+(cursor?'?cursor='+encodeURIComponent(cursor):''));files.push(...r.files);cursor=r.cursor}while(cursor);if(call!==version)return;const list=el('list');list.replaceChildren();if(!files.length){list.innerHTML='<div class="empty"><strong>Nenhum arquivo disponível</strong>Os arquivos enviados aparecerão aqui.</div>';return}for(const f of files.sort((a,b)=>b.date.localeCompare(a.date))){const row=document.createElement('div');row.className='row';const info=document.createElement('div'),title=document.createElement('strong'),meta=document.createElement('small');title.textContent=f.name;meta.textContent=size(f.size)+' · '+new Date(f.date).toLocaleString('pt-BR');info.append(title,meta);const path='/api/files/'+f.id;const link=document.createElement('button');link.textContent='Baixar';link.onclick=()=>download(path);const del=document.createElement('button');del.textContent='Excluir';del.onclick=async()=>{if(confirm('Excluir “'+f.name+'” dos dois computadores neste site?')){try{await api(path,{method:'DELETE'});await refresh()}catch(e){el('state').textContent=e.message}}};row.append(info,link,del);list.append(row)}}catch(e){if(call===version)el('list').textContent=e.message}}
-let busy=false;
-async function send(files){if(busy||!files.length)return;busy=true;el('pick').disabled=true;let count=0;try{for(const file of files){el('state').textContent='Enviando '+file.name+'…';const prog=el('prog');prog.hidden=false;prog.max=file.size||1;prog.value=0;const partSize=Math.max(8*1024**2,Math.ceil(file.size/10000));if(partSize>64*1024**2)throw Error("Este arquivo excede o limite de envio desta versão (625 GiB).");const started=await api('/api/files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:file.name,size:file.size})});if(started.uploadId){const path='/api/files/'+started.id+'?upload='+encodeURIComponent(started.uploadId);try{const parts=[];for(let pos=0;pos<file.size;pos+=partSize){const end=Math.min(pos+partSize,file.size);parts.push(await api(path+'&part='+(parts.length+1),{method:'PUT',body:file.slice(pos,end)}));prog.value=end}await api(path,{method:'POST',body:JSON.stringify(parts)})}catch(e){await api(path,{method:'DELETE'}).catch(()=>{});throw e}}count++;await refresh()}el('state').textContent=count===1?'Arquivo disponível para baixar.':count+' arquivos disponíveis para baixar.'}catch(e){el('state').textContent=e.message}finally{busy=false;el('pick').disabled=false;el('prog').hidden=true;el('input').value=''}}
-el('pick').onclick=()=>el('input').click();el('input').onchange=e=>send(Array.from(e.target.files));const drop=el('drop');drop.ondragover=e=>{e.preventDefault();drop.classList.add('over')};drop.ondragleave=()=>drop.classList.remove('over');drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');send(Array.from(e.dataTransfer.files))};el('refresh').onclick=refresh;setInterval(()=>{if(session&&!document.hidden)refresh()},15000);
-el('credentials').onsubmit=async event=>{
-  event.preventDefault();const button=event.target.querySelector('button');button.disabled=true;
-  try{
-    session=await token('password',{email:el('email').value.trim(),password:el('password').value});
-    await api('/api/files');el('login').hidden=true;el('private').hidden=false;el('logout').hidden=false;
-    el('password').value='';el('authStatus').textContent='';await refresh();
-  }catch(e){session=null;el('authStatus').textContent=e.message}finally{button.disabled=false}
+async function storage(path, options = {}) {
+  if (!session) throw Error('Entre novamente.');
+  if (Date.now() / 1000 >= session.expires_at - 60) {
+    const previous = session;
+    refreshing ??= loginToken('refresh_token', {
+      refresh_token: previous.refresh_token
+    }).finally(() => { refreshing = null; });
+    const renewed = await refreshing;
+    if (session === previous) session = renewed;
+  }
+  if (!session) throw Error('Entre novamente.');
+  const response = await fetch(projectUrl + '/storage/v1/' + path, {
+    ...options,
+    headers: { ...options.headers, apikey: publishableKey, Authorization: 'Bearer ' + session.access_token }
+  });
+  if (!response.ok) {
+    if (response.status === 401) throw Error('Sessão expirada. Entre novamente.');
+    if (response.status === 403) throw Error('Esta conta não tem acesso ao Ponte.');
+    if (response.status === 413) throw Error('O arquivo excede o limite de 50 MB.');
+    throw Error('O armazenamento não concluiu a operação. Verifique a conexão e a franquia do projeto.');
+  }
+  return response;
+}
+
+function jsonRequest(method, data) {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) };
+}
+
+function objectName(name) {
+  const bytes = new TextEncoder().encode(name);
+  if (bytes.length > 600) throw Error('O nome do arquivo é muito longo. Renomeie o arquivo e tente novamente.');
+  const encoded = btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
+  return crypto.randomUUID() + '_' + encoded;
+}
+
+function displayName(key) {
+  try {
+    const encoded = key.slice(37).replaceAll('-', '+').replaceAll('_', '/');
+    return new TextDecoder().decode(Uint8Array.from(atob(encoded), char => char.charCodeAt(0))) || key;
+  } catch {
+    return key;
+  }
+}
+
+function objectPath(name) {
+  return { key: session.user.id + '/' + name, path: bucket + '/' + session.user.id + '/' + encodeURIComponent(name) };
+}
+
+function formatSize(bytes) {
+  return new Intl.NumberFormat('pt-BR', {
+    style: 'unit', unit: bytes < 1_000_000 ? 'kilobyte' : 'megabyte', maximumFractionDigits: 1
+  }).format(bytes < 1_000_000 ? bytes / 1000 : bytes / 1_000_000);
+}
+
+async function download(file, name) {
+  const { path } = objectPath(file.name);
+  const response = await storage('object/authenticated/' + path);
+  const url = URL.createObjectURL(new Blob([await response.blob()], { type: 'application/octet-stream' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+async function remove(file, name) {
+  if (!confirm('Excluir “' + name + '” do Ponte?')) return;
+  await storage('object/' + bucket, jsonRequest('DELETE', { prefixes: [objectPath(file.name).key] }));
+  await refresh();
+}
+
+function fileButton(label, action, file, name) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      await action(file, name);
+    } catch (error) {
+      el('state').textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  return button;
+}
+
+async function listFiles() {
+  const files = [];
+  let page;
+  do {
+    const response = await storage('object/list/' + bucket, jsonRequest('POST', {
+      prefix: session.user.id, limit: pageSize, offset: files.length,
+      sortBy: { column: 'name', order: 'asc' }
+    }));
+    page = await response.json();
+    files.push(...page);
+  } while (page.length === pageSize);
+  return files.filter(file => file.id && file.metadata);
+}
+
+async function refresh() {
+  const call = ++listVersion;
+  try {
+    const files = await listFiles();
+    if (call !== listVersion) return;
+    const list = el('list');
+    list.replaceChildren();
+    if (!files.length) {
+      list.innerHTML = '<div class="empty"><strong>Nenhum arquivo disponível</strong>Os arquivos enviados aparecerão aqui.</div>';
+      return;
+    }
+    for (const file of files.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))) {
+      const row = document.createElement('div');
+      row.className = 'row';
+      const info = document.createElement('div');
+      const title = document.createElement('strong');
+      const meta = document.createElement('small');
+      const name = displayName(file.name);
+      title.textContent = name;
+      meta.textContent = formatSize(file.metadata.size) + ' · ' + new Date(file.created_at).toLocaleString('pt-BR');
+      info.append(title, meta);
+      row.append(info, fileButton('Baixar', download, file, name), fileButton('Excluir', remove, file, name));
+      list.append(row);
+    }
+  } catch (error) {
+    if (call === listVersion) el('list').textContent = error.message;
+  }
+}
+
+async function send(files) {
+  if (busy || !files.length) return;
+  busy = true;
+  el('pick').disabled = true;
+  const progress = el('prog');
+  progress.removeAttribute('value');
+  let sent = 0;
+  const errors = [];
+  try {
+    for (const file of files) {
+      try {
+        if (file.size > maxBytes) throw Error('excede o limite de 50 MB');
+        const { path } = objectPath(objectName(file.name));
+        el('state').textContent = 'Enviando ' + file.name + '…';
+        progress.hidden = false;
+        await storage('object/' + path, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream', 'x-upsert': 'false' },
+          body: file
+        });
+        sent++;
+      } catch (error) {
+        errors.push(file.name + ' — ' + error.message);
+      }
+    }
+    if (sent) await refresh();
+    const summary = sent === 1 ? '1 arquivo disponível para baixar.' : sent + ' arquivos disponíveis para baixar.';
+    el('state').textContent = [sent ? summary : '', ...errors].filter(Boolean).join(' ');
+  } finally {
+    busy = false;
+    el('pick').disabled = false;
+    progress.hidden = true;
+    el('input').value = '';
+  }
+}
+
+el('pick').onclick = () => el('input').click();
+el('input').onchange = event => send(Array.from(event.target.files));
+const drop = el('drop');
+drop.ondragover = event => { event.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = event => {
+  event.preventDefault();
+  drop.classList.remove('over');
+  send(Array.from(event.dataTransfer.files));
 };
-el('logout').onclick=async()=>{
-  if(busy&&!confirm('Sair agora interrompe o envio. Continuar?'))return;
-  const current=session;session=null;
-  if(current && config)await fetch(config.url+'/auth/v1/logout?scope=local',{method:'POST',headers:{apikey:config.key,Authorization:'Bearer '+current.access_token}}).catch(()=>{});
+el('refresh').onclick = refresh;
+setInterval(() => { if (session && !document.hidden) refresh(); }, 15_000);
+
+el('credentials').onsubmit = async event => {
+  event.preventDefault();
+  const button = event.target.querySelector('button');
+  button.disabled = true;
+  try {
+    if (!publishableKey || !ownerId) throw Error('O acesso ao Ponte está em configuração.');
+    const username = el('username').value.trim().toUpperCase();
+    if (username !== 'DUT8') throw Error('Confira o usuário e a senha.');
+    const signedIn = await loginToken('password', {
+      email: 'dut8@ponte.example.com', password: el('password').value
+    });
+    if (signedIn.user.id !== ownerId) throw Error('Esta conta não tem acesso ao Ponte.');
+    session = signedIn;
+    el('password').value = '';
+    el('authStatus').textContent = '';
+    el('login').hidden = true;
+    el('private').hidden = false;
+    el('logout').hidden = false;
+    await refresh();
+  } catch (error) {
+    session = null;
+    el('authStatus').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
+
+el('logout').onclick = async () => {
+  if (busy && !confirm('Sair agora pode interromper o envio. Continuar?')) return;
+  const current = session;
+  session = null;
+  if (current) {
+    await fetch(projectUrl + '/auth/v1/logout?scope=local', {
+      method: 'POST', headers: { apikey: publishableKey, Authorization: 'Bearer ' + current.access_token }
+    }).catch(() => {});
+  }
   location.reload();
 };
