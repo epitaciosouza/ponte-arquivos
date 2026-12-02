@@ -1,4 +1,4 @@
-import { projectUrl, publishableKey, ownerId } from './config.js';
+import { projectUrl, publishableKey, ownerId } from './supabase-config.js';
 
 const bucket = 'ponte-arquivos';
 const maxBytes = 50_000_000;
